@@ -245,7 +245,7 @@ class MultiTargetDetector:
                 return shots
 
         # Single-image detection
-        shots = self._detect_holes_single_image(crop_gray, rel_cx, rel_cy, bull, expected_r_px, x, y)
+        shots = self._detect_holes_single_image(crop_gray, rel_cx, rel_cy, bull, expected_r_px, x, y, crop_bgr=crop)
         if shots:
             shots.sort(key=lambda s: s.distance_mm)
             shots = shots[:max_shots]
@@ -263,94 +263,132 @@ class MultiTargetDetector:
         expected_r_px: float,
         crop_x: int,
         crop_y: int,
+        crop_bgr: Optional[np.ndarray] = None,
     ) -> List[DetectedShot]:
+        """
+        Detect 4.5mm pellet punctures on a single photo using Radial-Symmetry
+        Self-Reference + Color Anomaly + Circular Template Correlation.
+
+        Because a clean 10m Air Rifle target is radially symmetric around (rel_cx, rel_cy)
+        and achromatic (black/white), subtracting the radial median profile isolates:
+          - Dark holes in the white rings (1-3)
+          - Notches/holes straddling the Ring 4 (30.5mm) black/white border
+          - Bright/colored/deep-shadow holes + torn paper rims inside the black mark
+        while keeping intact concentric rings and digits near zero.
+        """
         ppm = bull.pixels_per_mm
-        expected_area_px = math.pi * (expected_r_px**2)
         h, w = crop_gray.shape
 
-        def _is_valid_hole_disc(hx: float, hy: float, hr: float) -> bool:
-            """
-            Verify that (hx, hy, hr) is a genuine filled puncture rather than
-            a printed concentric ring line (e.g. Ring 9 at 2.75mm radius) or digit.
-            """
-            dist_center_px = math.hypot(hx - rel_cx, hy - rel_cy)
-            # Reject concentric Ring 9 itself if centered near bullseye without strong fill contrast
-            inner_mask = np.zeros((h, w), dtype=np.uint8)
-            outer_mask = np.zeros((h, w), dtype=np.uint8)
-            r_in = max(2, int(round(hr * 0.72)))
-            r_out_1 = int(round(hr * 1.15))
-            r_out_2 = int(round(hr * 1.80))
-            cv2.circle(inner_mask, (int(round(hx)), int(round(hy))), r_in, 255, -1)
-            cv2.circle(outer_mask, (int(round(hx)), int(round(hy))), r_out_2, 255, -1)
-            cv2.circle(outer_mask, (int(round(hx)), int(round(hy))), r_out_1, 0, -1)
+        # 1. Build radial distance map from bull center
+        yy, xx = np.indices((h, w), dtype=np.float32)
+        dist_map = np.hypot(xx - rel_cx, yy - rel_cy)
+        max_score_px = 26.0 * ppm  # Active scoring zone + small margin
 
-            if np.count_nonzero(inner_mask) == 0 or np.count_nonzero(outer_mask) == 0:
-                return False
+        # 2. Compute radial median profile (1-pixel radial bins)
+        max_r_bin = int(math.ceil(dist_map.max())) + 1
+        dist_int = np.clip(np.round(dist_map).astype(np.int32), 0, max_r_bin - 1)
+        radial_med = np.zeros(max_r_bin, dtype=np.float32)
+        gray_f = crop_gray.astype(np.float32)
 
-            in_mean = float(cv2.mean(crop_gray, mask=inner_mask)[0])
-            out_mean = float(cv2.mean(crop_gray, mask=outer_mask)[0])
-            contrast = abs(in_mean - out_mean)
+        for r_bin in range(max_r_bin):
+            vals = gray_f[dist_int == r_bin]
+            if vals.size > 0:
+                radial_med[r_bin] = float(np.median(vals))
 
-            # In the white zone (outside black mark 15.25mm), a hole must be noticeably darker than paper
-            if dist_center_px > (BLACK_AIMING_MARK_RADIUS_MM * ppm):
-                return (out_mean - in_mean) >= 35.0
+        # Smooth radial profile slightly (preserve sharp Ring 4 step at 15.25mm!)
+        expected_bg = radial_med[dist_int]
 
-            # Inside the black aiming mark: printed rings/digits only shift mean slightly (~5-18 levels).
-            # A true puncture (either bright backing >110 or deep shadow hole <20) has strong contrast.
-            if dist_center_px < (1.2 * ppm) and hr > (expected_r_px * 1.05):
-                # Likely Ring 9 (2.75mm radius) unless strongly punctured
-                return contrast >= 45.0
+        # 3. Radial-subtracted residual (removes printed black circle & white rings)
+        residual = gray_f - expected_bg
+        residual[dist_map > max_score_px] = 0.0
 
-            return contrast >= 38.0
+        # Color saturation signal (catches skin/fabric/wood behind hole)
+        sat_norm = np.zeros((h, w), dtype=np.float32)
+        if crop_bgr is not None and crop_bgr.size > 0:
+            hsv = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
+            sat = hsv[:, :, 1].astype(np.float32)
+            med_sat = float(np.median(sat[dist_map <= max_score_px])) if np.any(dist_map <= max_score_px) else 0.0
+            sat_norm = np.clip(sat - med_sat - 12.0, 0.0, 255.0)
 
-        clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
-        enhanced = clahe.apply(crop_gray)
+        # 4. Local Disc vs Surrounding Annulus (eliminates broad glare gradients!)
+        r_in = max(3, int(round(expected_r_px * 0.85)))
+        r_a1 = int(round(expected_r_px * 1.30))
+        r_a2 = int(round(expected_r_px * 2.15))
 
-        min_r = max(3, int(round(expected_r_px * 0.78)))
-        max_r = int(round(expected_r_px * 1.25))
+        k_in_sz = r_in * 2 + 1
+        ky, kx = np.indices((k_in_sz, k_in_sz), dtype=np.float32)
+        in_kernel = (np.hypot(kx - r_in, ky - r_in) <= r_in).astype(np.float32)
+        in_kernel /= float(np.sum(in_kernel))
 
-        blurred = cv2.medianBlur(enhanced, 5)
-        circles = cv2.HoughCircles(
-            blurred,
-            cv2.HOUGH_GRADIENT,
-            dp=1.1,
-            minDist=int(expected_r_px * 1.5),
-            param1=90,
-            param2=28,
-            minRadius=min_r,
-            maxRadius=max_r,
-        )
+        k_a_sz = r_a2 * 2 + 1
+        ay, ax = np.indices((k_a_sz, k_a_sz), dtype=np.float32)
+        ad = np.hypot(ax - r_a2, ay - r_a2)
+        ann_kernel = ((ad >= r_a1) & (ad <= r_a2)).astype(np.float32)
+        ann_kernel /= float(np.sum(ann_kernel))
 
+        # Rim ring kernel (0.85*r .. 1.25*r) to catch torn white paper edges around black holes
+        rim_kernel = ((ad >= expected_r_px * 0.80) & (ad <= expected_r_px * 1.25)).astype(np.float32)
+        rim_kernel /= float(np.sum(rim_kernel))
+
+        disc_res = cv2.filter2D(residual, cv2.CV_32F, in_kernel)
+        ann_res = cv2.filter2D(residual, cv2.CV_32F, ann_kernel)
+        local_contrast = np.abs(disc_res - ann_res)
+
+        disc_sat = cv2.filter2D(sat_norm, cv2.CV_32F, in_kernel)
+        ann_sat = cv2.filter2D(sat_norm, cv2.CV_32F, ann_kernel)
+        local_sat = np.clip(disc_sat - ann_sat, 0.0, 255.0)
+
+        disc_gray = cv2.filter2D(gray_f, cv2.CV_32F, in_kernel)
+        ann_gray = cv2.filter2D(gray_f, cv2.CV_32F, ann_kernel)
+
+        # Torn-rim boost ONLY for genuine deep-void dark holes (core < 32 and noticeably darker than ink)
+        pos_res = np.clip(residual - 12.0, 0.0, 255.0)
+        rim_bright = cv2.filter2D(pos_res, cv2.CV_32F, rim_kernel)
+        is_deep_void = ((disc_res - ann_res) < -12.0) & (disc_gray < 34.0)
+        dark_hole_boost = np.where(is_deep_void, rim_bright * 2.0 + 18.0, 0.0)
+
+        # Combined hole score map
+        hole_map = np.maximum(local_contrast + dark_hole_boost, local_sat * 1.6)
+        hole_map[dist_map > max_score_px] = 0.0
+
+        # 5. Non-Maximum Suppression (min spacing = 1.6 * r_px)
+        nms_r = max(5, int(round(expected_r_px * 1.6)))
+        nms_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (nms_r * 2 + 1, nms_r * 2 + 1))
+        local_max = cv2.dilate(hole_map, nms_k)
+        is_peak = (hole_map == local_max) & (hole_map > 28.0) & (dist_map <= max_score_px)
+
+        peak_ys, peak_xs = np.where(is_peak)
+        candidates: List[Tuple[float, float, float]] = []
+
+        for py, px in zip(peak_ys, peak_xs):
+            score_val = float(hole_map[py, px])
+            d_px = float(dist_map[py, px])
+            in_g = float(disc_gray[py, px])
+            out_g = float(ann_gray[py, px])
+            l_sat = float(local_sat[py, px])
+
+            # Reject center 10-dot (0.5mm white dot)
+            if d_px < (0.9 * ppm) and score_val < 50.0 and l_sat < 20.0:
+                continue
+
+            # In white zone (> 15.25mm + 0.4*r): hole must be substantially darker than surrounding paper
+            if d_px > (BLACK_AIMING_MARK_RADIUS_MM * ppm + expected_r_px * 0.4):
+                if (out_g - in_g) < 35.0 and l_sat < 22.0:
+                    continue
+            else:
+                # Inside or on border of black aiming mark:
+                if score_val < 34.0:
+                    continue
+
+            candidates.append((float(px), float(py), score_val))
+
+        # Sort strongest candidates first, enforce minimum separation
+        candidates.sort(key=lambda c: c[2], reverse=True)
         detected_centers: List[Tuple[float, float, float]] = []
-
-        if circles is not None:
-            circles_np = np.round(circles[0, :]).astype(int)
-            for c in circles_np:
-                hx, hy, hr = float(c[0]), float(c[1]), float(c[2])
-                dist_from_bull_center = math.hypot(hx - rel_cx, hy - rel_cy)
-                if dist_from_bull_center <= ((22.75 + 5.0) * ppm) and _is_valid_hole_disc(hx, hy, hr):
-                    detected_centers.append((hx, hy, hr))
-
-        # Also check dark solid blobs in the white zone / bright punctures in black zone
-        thresh = cv2.adaptiveThreshold(
-            enhanced, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 25, 14
-        )
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-        opened = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, kernel)
-        contours, _ = cv2.findContours(opened, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-        for cnt in contours:
-            area = cv2.contourArea(cnt)
-            if (expected_area_px * 0.45) <= area <= (expected_area_px * 2.4):
-                perimeter = cv2.arcLength(cnt, True)
-                if perimeter > 0:
-                    circ = (4 * math.pi * area) / (perimeter**2)
-                    if circ >= 0.58:
-                        (bx, by), br = cv2.minEnclosingCircle(cnt)
-                        dist_to_center = math.hypot(bx - rel_cx, by - rel_cy)
-                        if dist_to_center <= ((22.75 + 5.0) * ppm) and _is_valid_hole_disc(bx, by, br):
-                            if not any(math.hypot(bx - dx, by - dy) < (expected_r_px * 0.9) for dx, dy, _ in detected_centers):
-                                detected_centers.append((bx, by, br))
+        min_sep = expected_r_px * 1.4
+        for hx, hy, _ in candidates:
+            if not any(math.hypot(hx - dx, hy - dy) < min_sep for dx, dy, _ in detected_centers):
+                detected_centers.append((hx, hy, expected_r_px))
 
         shots: List[DetectedShot] = []
         for idx, (hx, hy, hr) in enumerate(detected_centers, start=1):
