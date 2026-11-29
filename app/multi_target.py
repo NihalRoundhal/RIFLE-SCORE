@@ -264,12 +264,48 @@ class MultiTargetDetector:
     ) -> List[DetectedShot]:
         ppm = bull.pixels_per_mm
         expected_area_px = math.pi * (expected_r_px**2)
+        h, w = crop_gray.shape
 
-        clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+        def _is_valid_hole_disc(hx: float, hy: float, hr: float) -> bool:
+            """
+            Verify that (hx, hy, hr) is a genuine filled puncture rather than
+            a printed concentric ring line (e.g. Ring 9 at 2.75mm radius) or digit.
+            """
+            dist_center_px = math.hypot(hx - rel_cx, hy - rel_cy)
+            # Reject concentric Ring 9 itself if centered near bullseye without strong fill contrast
+            inner_mask = np.zeros((h, w), dtype=np.uint8)
+            outer_mask = np.zeros((h, w), dtype=np.uint8)
+            r_in = max(2, int(round(hr * 0.72)))
+            r_out_1 = int(round(hr * 1.15))
+            r_out_2 = int(round(hr * 1.80))
+            cv2.circle(inner_mask, (int(round(hx)), int(round(hy))), r_in, 255, -1)
+            cv2.circle(outer_mask, (int(round(hx)), int(round(hy))), r_out_2, 255, -1)
+            cv2.circle(outer_mask, (int(round(hx)), int(round(hy))), r_out_1, 0, -1)
+
+            if np.count_nonzero(inner_mask) == 0 or np.count_nonzero(outer_mask) == 0:
+                return False
+
+            in_mean = float(cv2.mean(crop_gray, mask=inner_mask)[0])
+            out_mean = float(cv2.mean(crop_gray, mask=outer_mask)[0])
+            contrast = abs(in_mean - out_mean)
+
+            # In the white zone (outside black mark 15.25mm), a hole must be noticeably darker than paper
+            if dist_center_px > (BLACK_AIMING_MARK_RADIUS_MM * ppm):
+                return (out_mean - in_mean) >= 35.0
+
+            # Inside the black aiming mark: printed rings/digits only shift mean slightly (~5-18 levels).
+            # A true puncture (either bright backing >110 or deep shadow hole <20) has strong contrast.
+            if dist_center_px < (1.2 * ppm) and hr > (expected_r_px * 1.05):
+                # Likely Ring 9 (2.75mm radius) unless strongly punctured
+                return contrast >= 45.0
+
+            return contrast >= 38.0
+
+        clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
         enhanced = clahe.apply(crop_gray)
 
-        min_r = max(3, int(round(expected_r_px * 0.70)))
-        max_r = int(round(expected_r_px * 1.45))
+        min_r = max(3, int(round(expected_r_px * 0.78)))
+        max_r = int(round(expected_r_px * 1.25))
 
         blurred = cv2.medianBlur(enhanced, 5)
         circles = cv2.HoughCircles(
@@ -277,8 +313,8 @@ class MultiTargetDetector:
             cv2.HOUGH_GRADIENT,
             dp=1.1,
             minDist=int(expected_r_px * 1.5),
-            param1=80,
-            param2=22,
+            param1=90,
+            param2=28,
             minRadius=min_r,
             maxRadius=max_r,
         )
@@ -290,11 +326,12 @@ class MultiTargetDetector:
             for c in circles_np:
                 hx, hy, hr = float(c[0]), float(c[1]), float(c[2])
                 dist_from_bull_center = math.hypot(hx - rel_cx, hy - rel_cy)
-                if dist_from_bull_center <= ((22.75 + 5.0) * ppm):
+                if dist_from_bull_center <= ((22.75 + 5.0) * ppm) and _is_valid_hole_disc(hx, hy, hr):
                     detected_centers.append((hx, hy, hr))
 
+        # Also check dark solid blobs in the white zone / bright punctures in black zone
         thresh = cv2.adaptiveThreshold(
-            enhanced, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 21, 8
+            enhanced, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 25, 14
         )
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         opened = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, kernel)
@@ -302,14 +339,14 @@ class MultiTargetDetector:
 
         for cnt in contours:
             area = cv2.contourArea(cnt)
-            if (expected_area_px * 0.35) <= area <= (expected_area_px * 2.8):
+            if (expected_area_px * 0.45) <= area <= (expected_area_px * 2.4):
                 perimeter = cv2.arcLength(cnt, True)
                 if perimeter > 0:
                     circ = (4 * math.pi * area) / (perimeter**2)
-                    if circ >= 0.45:
+                    if circ >= 0.58:
                         (bx, by), br = cv2.minEnclosingCircle(cnt)
                         dist_to_center = math.hypot(bx - rel_cx, by - rel_cy)
-                        if dist_to_center <= ((22.75 + 5.0) * ppm):
+                        if dist_to_center <= ((22.75 + 5.0) * ppm) and _is_valid_hole_disc(bx, by, br):
                             if not any(math.hypot(bx - dx, by - dy) < (expected_r_px * 0.9) for dx, dy, _ in detected_centers):
                                 detected_centers.append((bx, by, br))
 

@@ -121,18 +121,20 @@ function setPanelTab(tab) {
 async function startWebcamStream() {
   if (!$liveVideo) return;
   try {
-    _videoStream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        facingMode: { ideal: 'environment' }, // prefer rear camera on mobile
-        width: { ideal: 1920 },
-        height: { ideal: 1080 }
-      },
-    });
+    if (!_videoStream) {
+      _videoStream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 }
+        },
+      });
+    }
     $liveVideo.srcObject = _videoStream;
     $liveVideo.classList.add('active');
+    await $liveVideo.play().catch(() => {});
   } catch (err) {
     console.warn('Camera access denied or unavailable:', err);
-    // Smooth fallback: open file/camera picker if webcam cannot be opened
     const fileInput = document.getElementById('fileUploadInput');
     if (fileInput) fileInput.click();
   }
@@ -164,9 +166,15 @@ async function captureFromCamera() {
       hideSpinner();
     }
   } else {
-    // Client-side camera capture via video element
+    showSpinner('Capturing Target Photo...');
     if (!_videoStream && $liveVideo) {
       await startWebcamStream();
+    }
+    if ($liveVideo && $liveVideo.videoWidth === 0) {
+      await new Promise((resolve) => {
+        $liveVideo.onloadedmetadata = () => resolve();
+        setTimeout(resolve, 600);
+      });
     }
     if ($liveVideo && $liveVideo.videoWidth > 0) {
       const c = document.createElement('canvas');
@@ -176,10 +184,11 @@ async function captureFromCamera() {
       ctx.drawImage($liveVideo, 0, 0);
       c.toBlob((blob) => {
         uploadPhotoFile(blob);
-      }, 'image/jpeg', 0.92);
+      }, 'image/jpeg', 0.95);
     } else {
-      // Trigger file upload if direct camera unavailable
-      document.getElementById('fileUploadInput').click();
+      hideSpinner();
+      const fileInput = document.getElementById('fileUploadInput');
+      if (fileInput) fileInput.click();
     }
   }
 }
@@ -277,82 +286,143 @@ function analyzeTargetSheetCanvas(img) {
 }
 
 function detectBullsClient(ctx, w, h) {
-  // Sample a grid of candidates or detect dark circles
-  // 10-bull sheets are arranged in rows (e.g. 2x5 or 3x4)
-  const imgData = ctx.getImageData(0, 0, w, h);
-  const data = imgData.data;
+  // Downsample to ~260px max side for fast, accurate connected-component bull detection
+  const scale = Math.min(1.0, 260 / Math.max(w, h));
+  const sw = Math.max(32, Math.round(w * scale));
+  const sh = Math.max(32, Math.round(h * scale));
 
-  // Find median dark intensity
-  const step = Math.max(4, Math.floor(Math.min(w, h) / 300));
-  const darkSamples = [];
-  for (let y = 0; y < h; y += step * 4) {
-    for (let x = 0; x < w; x += step * 4) {
-      const idx = (y * w + x) * 4;
-      const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
-      if (lum < 70) darkSamples.push({ x, y });
+  const tmp = document.createElement('canvas');
+  tmp.width = sw;
+  tmp.height = sh;
+  const tctx = tmp.getContext('2d');
+  tctx.drawImage(ctx.canvas, 0, 0, sw, sh);
+  const data = tctx.getImageData(0, 0, sw, sh).data;
+
+  // Compute luminance & Otsu threshold
+  const lum = new Uint8Array(sw * sh);
+  const hist = new Int32Array(256);
+  for (let i = 0; i < sw * sh; i++) {
+    const idx = i * 4;
+    const v = Math.round(0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2]);
+    lum[i] = v;
+    hist[v]++;
+  }
+
+  let total = sw * sh;
+  let sum = 0;
+  for (let i = 0; i < 256; i++) sum += i * hist[i];
+  let sumB = 0, wB = 0, varMax = 0, otsuT = 95;
+  for (let t = 0; t < 256; t++) {
+    wB += hist[t];
+    if (wB === 0) continue;
+    const wF = total - wB;
+    if (wF === 0) break;
+    sumB += t * hist[t];
+    const mB = sumB / wB;
+    const mF = (sum - sumB) / wF;
+    const varBetween = wB * wF * (mB - mF) * (mB - mF);
+    if (varBetween > varMax) {
+      varMax = varBetween;
+      otsuT = t;
+    }
+  }
+  const darkThresh = Math.min(115, Math.max(55, otsuT));
+
+  // Binary dark mask + 1-pass dilation to bridge thin ring lines / holes inside black mark
+  const dark = new Uint8Array(sw * sh);
+  for (let i = 0; i < sw * sh; i++) {
+    dark[i] = lum[i] < darkThresh ? 1 : 0;
+  }
+
+  // Flood-fill connected components
+  const visited = new Uint8Array(sw * sh);
+  const components = [];
+  const queue = new Int32Array(sw * sh);
+
+  for (let y = 1; y < sh - 1; y++) {
+    for (let x = 1; x < sw - 1; x++) {
+      const start = y * sw + x;
+      if (!dark[start] || visited[start]) continue;
+
+      let head = 0, tail = 0;
+      queue[tail++] = start;
+      visited[start] = 1;
+
+      let minX = x, maxX = x, minY = y, maxY = y;
+      let sumX = 0, sumY = 0, area = 0;
+
+      while (head < tail) {
+        const p = queue[head++];
+        const px = p % sw;
+        const py = (p - px) / sw;
+        area++;
+        sumX += px;
+        sumY += py;
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+
+        const neighbors = [p - 1, p + 1, p - sw, p + sw];
+        for (const np of neighbors) {
+          if (np >= 0 && np < sw * sh && !visited[np] && dark[np]) {
+            visited[np] = 1;
+            queue[tail++] = np;
+          }
+        }
+      }
+
+      const bw = maxX - minX + 1;
+      const bh = maxY - minY + 1;
+      const aspect = bw / Math.max(1, bh);
+      const fillRatio = area / (bw * bh);
+      const areaFrac = area / (sw * sh);
+
+      // Black aiming mark (30.5mm): round (fill ~0.785), compact, at least 0.15% of frame
+      if (areaFrac >= 0.0015 && areaFrac <= 0.35 && aspect >= 0.55 && aspect <= 1.8 && fillRatio >= 0.45) {
+        const cx = ((minX + maxX) / 2.0) / scale;
+        const cy = ((minY + maxY) / 2.0) / scale;
+        const r = ((bw + bh) / 4.0) / scale;
+        components.push({ x: cx, y: cy, r, area });
+      }
     }
   }
 
-  // Cluster dark points into target bulls
-  const expectedRadiusEstimate = Math.min(w, h) * 0.055;
-  const clusters = [];
-
-  darkSamples.forEach((pt) => {
-    let matched = false;
-    for (const c of clusters) {
-      const d = Math.hypot(pt.x - c.x, pt.y - c.y);
-      if (d < expectedRadiusEstimate * 1.5) {
-        c.pts.push(pt);
-        c.x = Math.round(c.pts.reduce((a, b) => a + b.x, 0) / c.pts.length);
-        c.y = Math.round(c.pts.reduce((a, b) => a + b.y, 0) / c.pts.length);
-        matched = true;
-        break;
-      }
-    }
-    if (!matched) {
-      clusters.push({ x: pt.x, y: pt.y, pts: [pt] });
-    }
-  });
-
-  // Keep clusters with sufficient density
-  const valid = clusters.filter((c) => c.pts.length >= 6);
-
-  // If no good clusters found, create a standard 10-bull grid over the card
   let finalBulls = [];
-  if (valid.length >= 4) {
-    finalBulls = valid.map((c) => {
-      const r = expectedRadiusEstimate;
-      const ppm = r / BLACK_AIMING_MARK_RADIUS_MM;
+  if (components.length > 0) {
+    // Keep components consistent with the largest/median bull radius (filters out tiny logos/smudges)
+    const maxR = Math.max(...components.map((c) => c.r));
+    const filtered = components.filter((c) => c.r >= maxR * 0.55);
+
+    finalBulls = filtered.map((c) => {
+      const ppm = c.r / BLACK_AIMING_MARK_RADIUS_MM;
+      const halfBox = c.r * (38.0 / BLACK_AIMING_MARK_RADIUS_MM);
+      const x1 = Math.max(0, Math.round(c.x - halfBox));
+      const y1 = Math.max(0, Math.round(c.y - halfBox));
+      const x2 = Math.min(w, Math.round(c.x + halfBox));
+      const y2 = Math.min(h, Math.round(c.y + halfBox));
       return {
         x: c.x,
         y: c.y,
-        r,
+        r: c.r,
         ppm,
-        bbox: [Math.max(0, c.x - r * 2.2), Math.max(0, c.y - r * 2.2), r * 4.4, r * 4.4],
+        bbox: [x1, y1, x2 - x1, y2 - y1],
       };
     });
   } else {
-    // Standard 10-Bull grid fallback (2 rows x 5 columns)
-    const marginX = w * 0.12;
-    const marginY = h * 0.18;
-    const stepX = (w - marginX * 2) / 4;
-    const stepY = (h - marginY * 2);
-    const r = Math.min(w, h) * 0.055;
+    // Fallback: single centered bull if nothing detected
+    const cx = w / 2.0;
+    const cy = h / 2.0;
+    const r = Math.min(w, h) * 0.175;
     const ppm = r / BLACK_AIMING_MARK_RADIUS_MM;
-
-    for (let row = 0; row < 2; row++) {
-      for (let col = 0; col < 5; col++) {
-        const cx = marginX + col * stepX;
-        const cy = marginY + row * stepY;
-        finalBulls.push({
-          x: cx,
-          y: cy,
-          r,
-          ppm,
-          bbox: [Math.max(0, cx - r * 2.2), Math.max(0, cy - r * 2.2), r * 4.4, r * 4.4],
-        });
-      }
-    }
+    const halfBox = r * (38.0 / BLACK_AIMING_MARK_RADIUS_MM);
+    finalBulls.push({
+      x: cx,
+      y: cy,
+      r,
+      ppm,
+      bbox: [Math.max(0, cx - halfBox), Math.max(0, cy - halfBox), halfBox * 2, halfBox * 2],
+    });
   }
 
   // Sort bulls into reading order (top-to-bottom, left-to-right)
@@ -408,6 +478,7 @@ function renderAnnotatedSheetClient() {
     }
   });
 
+  $sheetImg.style.display = '';
   $sheetImg.src = canvas.toDataURL('image/jpeg', 0.85);
 }
 
@@ -510,8 +581,8 @@ function drawClientBullCropWithRings(bull) {
     const ctx = c.getContext('2d');
     ctx.drawImage(baseImg, 0, 0);
 
-    const icx = c.width / 2;
-    const icy = c.height / 2;
+    const icx = bull.center[0] - bull.bbox[0];
+    const icy = bull.center[1] - bull.bbox[1];
     const ppm = bull.pixels_per_mm;
 
     // Draw concentric rings
@@ -659,8 +730,8 @@ $inspectorBox.addEventListener('click', async (e) => {
     const bullX = rel_x * naturalW;
     const bullY = rel_y * naturalH;
 
-    const centerBullX = naturalW / 2;
-    const centerBullY = naturalH / 2;
+    const centerBullX = _activeBullData.center[0] - _activeBullData.bbox[0];
+    const centerBullY = _activeBullData.center[1] - _activeBullData.bbox[1];
     const distPx = Math.hypot(bullX - centerBullX, bullY - centerBullY);
     const distMm = distPx / _activeBullData.pixels_per_mm;
 
