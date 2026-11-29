@@ -110,10 +110,12 @@ class MultiTargetDetector:
             candidate_bulls.append((cx, cy, r_px, ppm, None))
 
         radii = [b[2] for b in candidate_bulls]
-        median_r = float(np.median(radii))
+        # Use max_r (not median) so small 4.5mm pellet holes in the white rings
+        # never pull down the reference radius and get mistaken for a 2nd bull.
+        max_r = max(radii)
         filtered_bulls = [
             b for b in candidate_bulls
-            if (median_r * 0.55) <= b[2] <= (median_r * 1.65)
+            if b[2] >= (max_r * 0.65)
         ]
 
         if not filtered_bulls:
@@ -124,7 +126,7 @@ class MultiTargetDetector:
             bx, by, br, bppm, bellipse = b
             duplicate = False
             for db in deduped:
-                if math.hypot(bx - db[0], by - db[1]) < (median_r * 0.8):
+                if math.hypot(bx - db[0], by - db[1]) < (max_r * 0.8):
                     duplicate = True
                     break
             if not duplicate:
