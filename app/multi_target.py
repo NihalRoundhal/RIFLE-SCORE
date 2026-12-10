@@ -348,7 +348,7 @@ class MultiTargetDetector:
         disc_gray = cv2.filter2D(gray_f, cv2.CV_32F, in_kernel)
         ann_gray = cv2.filter2D(gray_f, cv2.CV_32F, ann_kernel)
 
-        # Torn-rim boost ONLY for genuine deep-void dark holes (core < 32 and noticeably darker than ink)
+        # Torn-rim boost ONLY for genuine deep-void dark holes (core < 34 and noticeably darker than ink)
         pos_res = np.clip(residual - 12.0, 0.0, 255.0)
         rim_bright = cv2.filter2D(pos_res, cv2.CV_32F, rim_kernel)
         is_deep_void = ((disc_res - ann_res) < -12.0) & (disc_gray < 34.0)
@@ -358,11 +358,11 @@ class MultiTargetDetector:
         hole_map = np.maximum(local_contrast + dark_hole_boost, local_sat * 1.6)
         hole_map[dist_map > max_score_px] = 0.0
 
-        # 5. Non-Maximum Suppression (min spacing = 1.6 * r_px)
-        nms_r = max(5, int(round(expected_r_px * 1.6)))
+        # 5. Non-Maximum Suppression (min spacing = 1.25 * r_px so close/grouped shots are kept)
+        nms_r = max(4, int(round(expected_r_px * 1.25)))
         nms_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (nms_r * 2 + 1, nms_r * 2 + 1))
         local_max = cv2.dilate(hole_map, nms_k)
-        is_peak = (hole_map == local_max) & (hole_map > 28.0) & (dist_map <= max_score_px)
+        is_peak = (hole_map == local_max) & (hole_map > 24.0) & (dist_map <= max_score_px)
 
         peak_ys, peak_xs = np.where(is_peak)
         candidates: List[Tuple[float, float, float]] = []
@@ -375,12 +375,12 @@ class MultiTargetDetector:
             l_sat = float(local_sat[py, px])
 
             # Reject center 10-dot (0.5mm white dot)
-            if d_px < (0.9 * ppm) and score_val < 50.0 and l_sat < 20.0:
+            if d_px < (0.9 * ppm) and score_val < 48.0 and l_sat < 20.0:
                 continue
 
-            # In white zone (> 15.25mm + 0.4*r): hole must be substantially darker than surrounding paper
+            # In white zone (> 15.25mm + 0.4*r): hole must be noticeably darker than surrounding paper
             if d_px > (BLACK_AIMING_MARK_RADIUS_MM * ppm + expected_r_px * 0.4):
-                if (out_g - in_g) < 35.0 and l_sat < 22.0:
+                if (out_g - in_g) < 28.0 and l_sat < 20.0:
                     continue
             else:
                 # Inside or on border of black aiming mark:
@@ -392,7 +392,7 @@ class MultiTargetDetector:
         # Sort strongest candidates first, enforce minimum separation
         candidates.sort(key=lambda c: c[2], reverse=True)
         detected_centers: List[Tuple[float, float, float]] = []
-        min_sep = expected_r_px * 1.4
+        min_sep = expected_r_px * 1.15
         for hx, hy, _ in candidates:
             if not any(math.hypot(hx - dx, hy - dy) < min_sep for dx, dy, _ in detected_centers):
                 detected_centers.append((hx, hy, expected_r_px))
