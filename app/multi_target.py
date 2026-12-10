@@ -55,10 +55,12 @@ class MultiTargetDetector:
     def __init__(self) -> None:
         pass
 
-    def detect_bulls(self, image: np.ndarray) -> List[TargetBull]:
+    def detect_bulls(self, image: np.ndarray, single_bull: bool = True) -> List[TargetBull]:
         """
-        Detect all 30.5 mm black aiming marks on the target sheet.
-        Orders them systematically: row-by-row from top-left to bottom-right.
+        Detect the 30.5 mm black aiming mark(s) on the target card.
+        When single_bull=True (default), returns only the single best circular
+        black bullseye in the photo so background objects or shots are never
+        mistaken for a second bull.
         """
         h, w = image.shape[:2]
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
@@ -76,13 +78,14 @@ class MultiTargetDetector:
 
         candidate_bulls = []
         frame_area = w * h
+        diag = math.hypot(w / 2.0, h / 2.0)
 
         for cnt in contours:
             if len(cnt) < 5:
                 continue
 
             area = cv2.contourArea(cnt)
-            if area < (0.0008 * frame_area) or area > (0.25 * frame_area):
+            if area < (0.0008 * frame_area) or area > (0.35 * frame_area):
                 continue
 
             perimeter = cv2.arcLength(cnt, True)
@@ -101,41 +104,45 @@ class MultiTargetDetector:
             radius_px = (ma + mi) / 4.0
             ppm = radius_px / BLACK_AIMING_MARK_RADIUS_MM
 
-            candidate_bulls.append((ex, ey, radius_px, ppm, ellipse))
+            center_dist = math.hypot(ex - w / 2.0, ey - h / 2.0) / max(1.0, diag)
+            quality = circularity * (1.0 - 0.35 * center_dist) * math.sqrt(area / frame_area)
+            candidate_bulls.append((ex, ey, radius_px, ppm, ellipse, quality))
 
         if not candidate_bulls:
             cx, cy = w / 2.0, h / 2.0
             r_px = min(w, h) * 0.18
             ppm = r_px / BLACK_AIMING_MARK_RADIUS_MM
-            candidate_bulls.append((cx, cy, r_px, ppm, None))
+            candidate_bulls.append((cx, cy, r_px, ppm, None, 1.0))
 
-        radii = [b[2] for b in candidate_bulls]
-        # Use max_r (not median) so small 4.5mm pellet holes in the white rings
-        # never pull down the reference radius and get mistaken for a 2nd bull.
-        max_r = max(radii)
-        filtered_bulls = [
-            b for b in candidate_bulls
-            if b[2] >= (max_r * 0.65)
-        ]
+        if single_bull:
+            best = max(candidate_bulls, key=lambda b: b[5])
+            deduped = [best]
+        else:
+            radii = [b[2] for b in candidate_bulls]
+            max_r = max(radii)
+            filtered_bulls = [
+                b for b in candidate_bulls
+                if b[2] >= (max_r * 0.65)
+            ]
 
-        if not filtered_bulls:
-            filtered_bulls = candidate_bulls
+            if not filtered_bulls:
+                filtered_bulls = candidate_bulls
 
-        deduped = []
-        for b in filtered_bulls:
-            bx, by, br, bppm, bellipse = b
-            duplicate = False
-            for db in deduped:
-                if math.hypot(bx - db[0], by - db[1]) < (max_r * 0.8):
-                    duplicate = True
-                    break
-            if not duplicate:
-                deduped.append(b)
+            deduped = []
+            for b in filtered_bulls:
+                bx, by, br, bppm, bellipse, _q = b
+                duplicate = False
+                for db in deduped:
+                    if math.hypot(bx - db[0], by - db[1]) < (max_r * 0.8):
+                        duplicate = True
+                        break
+                if not duplicate:
+                    deduped.append(b)
 
         sorted_raw = self._sort_bulls_grid(deduped)
 
         target_bulls: List[TargetBull] = []
-        for idx, (bx, by, br, bppm, _) in enumerate(sorted_raw, start=1):
+        for idx, (bx, by, br, bppm, _, _q) in enumerate(sorted_raw, start=1):
             crop_half_px = int(round(br * (38.0 / BLACK_AIMING_MARK_RADIUS_MM)))
             x1 = max(0, int(round(bx - crop_half_px)))
             y1 = max(0, int(round(by - crop_half_px)))

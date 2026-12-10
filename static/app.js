@@ -49,7 +49,7 @@ let _currentBullsData = [];
 let _activeBullData = null;
 let _sessionShots = [];
 let _cardIndex = 1;
-let _shotsPerTarget = 1;
+let _shotsPerTarget = 5;
 let _hasBackend = null; // true if connected to Python backend
 let _clientImage = null; // HTMLImageElement in client mode
 let _videoStream = null;
@@ -383,32 +383,32 @@ function detectBullsClient(ctx, w, h) {
         const cx = ((minX + maxX) / 2.0) / scale;
         const cy = ((minY + maxY) / 2.0) / scale;
         const r = ((bw + bh) / 4.0) / scale;
-        components.push({ x: cx, y: cy, r, area });
+        const diag = Math.hypot(w / 2.0, h / 2.0);
+        const centerDist = Math.hypot(cx - w / 2.0, cy - h / 2.0) / Math.max(1.0, diag);
+        const quality = fillRatio * (1.0 - 0.35 * centerDist) * Math.sqrt(areaFrac);
+        components.push({ x: cx, y: cy, r, area, quality });
       }
     }
   }
 
   let finalBulls = [];
   if (components.length > 0) {
-    // Keep components consistent with the largest/median bull radius (filters out tiny logos/smudges)
-    const maxR = Math.max(...components.map((c) => c.r));
-    const filtered = components.filter((c) => c.r >= maxR * 0.55);
-
-    finalBulls = filtered.map((c) => {
-      const ppm = c.r / BLACK_AIMING_MARK_RADIUS_MM;
-      const halfBox = c.r * (38.0 / BLACK_AIMING_MARK_RADIUS_MM);
-      const x1 = Math.max(0, Math.round(c.x - halfBox));
-      const y1 = Math.max(0, Math.round(c.y - halfBox));
-      const x2 = Math.min(w, Math.round(c.x + halfBox));
-      const y2 = Math.min(h, Math.round(c.y + halfBox));
-      return {
-        x: c.x,
-        y: c.y,
-        r: c.r,
-        ppm,
-        bbox: [x1, y1, x2 - x1, y2 - y1],
-      };
-    });
+    // 1 photo = 1 black bullseye: pick the single highest-quality circular bull
+    components.sort((a, b) => b.quality - a.quality);
+    const best = components[0];
+    const ppm = best.r / BLACK_AIMING_MARK_RADIUS_MM;
+    const halfBox = best.r * (38.0 / BLACK_AIMING_MARK_RADIUS_MM);
+    const x1 = Math.max(0, Math.round(best.x - halfBox));
+    const y1 = Math.max(0, Math.round(best.y - halfBox));
+    const x2 = Math.min(w, Math.round(best.x + halfBox));
+    const y2 = Math.min(h, Math.round(best.y + halfBox));
+    finalBulls = [{
+      x: best.x,
+      y: best.y,
+      r: best.r,
+      ppm,
+      bbox: [x1, y1, x2 - x1, y2 - y1],
+    }];
   } else {
     // Fallback: single centered bull if nothing detected
     const cx = w / 2.0;

@@ -58,7 +58,7 @@ _current_bulls: List[TargetBull] = []
 # Match Session Tracking
 _session_shots: List[Dict[str, Any]] = []
 _current_card_index: int = 1
-_shots_per_target: int = 1
+_shots_per_target: int = 5
 
 # Camera Preview State
 _camera: Optional[CameraStream] = None
